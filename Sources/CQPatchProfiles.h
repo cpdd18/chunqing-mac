@@ -1,0 +1,403 @@
+#import <Foundation/Foundation.h>
+#import <mach/machine.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+typedef NS_ENUM(NSInteger, CQPatchState) {
+    CQPatchStateUnavailable = 0,
+    CQPatchStatePristine,
+    CQPatchStateApplied,
+    CQPatchStateInvalidBytes,
+};
+
+/// 一处代码入口：地址加前 12 条指令。收藏相关函数的开头大量雷同，
+/// 只核对 4 条会在同一文件里撞上几千处，12 条才唯一。
+typedef struct {
+    uint64_t address;
+    uint32_t words[12];
+} CQCodeSite;
+
+/// 收藏语音转发用到的入口，用法见 CQFavoriteVoice.h。只有 arm64。
+typedef struct {
+    /// 收藏语音视图模型的菜单标志函数。+0xC 处的 and 清掉了「转发」位。
+    CQCodeSite menuFlags;
+    /// (收藏项, shared_ptr<消息> *out) -> 错误码，0 为成功。
+    CQCodeSite convertItem;
+    /// 同上，参数是收藏项里的单个内容。
+    CQCodeSite convertDataItem;
+    CQCodeSite firstDataItem;
+    CQCodeSite localPath;
+    CQCodeSite alternatePath;
+    CQCodeSite makeVoice;
+    CQCodeSite baseClone;
+    /// 收藏语音存在收藏数据库里，不落成文件。微信播放时的读取顺序：
+    /// 上下文 -> 数据库 -> 内容存储；(内容存储, 内容编号) -> silk，没有就下载后再读一次。
+    CQCodeSite voiceContext;
+    CQCodeSite voiceDatabase;
+    CQCodeSite voiceStore;
+    CQCodeSite voiceBytes;
+    CQCodeSite voiceDownload;
+    /// 以上都只能在微信的协程里调用，所以还要启动协程和等待结果的入口。
+    CQCodeSite awaitPromise;
+    CQCodeSite application;
+    CQCodeSite workScope;
+    CQCodeSite launch;
+    CQCodeSite copyDataItem;
+    CQCodeSite destroyDataItem;
+    /// 语音消息类虚表的首个槽位。第 5 槽必须指向 baseClone。
+    uint64_t voiceVtable;
+} CQFavoriteVoiceSites;
+
+/// 群聊发言人名字后面加「群主」「管理员」用到的入口，用法见 CQGroupRole.h。
+typedef struct {
+    /// (名字回调, 名字数据) 把发言人名字写进名字控件。只读名字数据 +0 和 +0x18 两个字符串，
+    /// +0 是显示名。回调 +0x8 是消息格子，+0x10 是发言人 ID。
+    CQCodeSite senderName;
+    /// 群资料存储的构造 (this, ...) 和析构 (this)。登录时构造，退出登录时析构。
+    CQCodeSite storageCreate;
+    CQCodeSite storageDestroy;
+    /// (存储, const std::string &群 ID) -> shared_ptr<群资料>，经 x8 返回。同步读 contact.db。
+    CQCodeSite roomInfo;
+    /// 群资料存储的虚表，用来确认记下的指针还是存储对象。
+    uint64_t storageVtable;
+    /// __release_weak，引用计数归零后释放控制块。
+    uint64_t releaseWeak;
+    uint32_t releaseWeakWords[3];
+    /// (消息行控件, 排版参数) 每次把一条消息排进一行时调用。行是 QWidget，
+    /// +0x258 指向这一行当前的消息。行会被反复拿来显示别的消息。
+    CQCodeSite rowLayout;
+    /// 给行上底色用到的 Qt 5 函数（静态链接在 wechat.dylib 里，只校验不挂钩）：
+    /// QString::fromLatin1 (const char *, int) -> QArrayData *；
+    /// QObject::setObjectName / QWidget::setStyleSheet (对象, const QString *)；
+    /// QObject::objectName (对象) -> QString，经 x8 返回；
+    /// QWidget::setAttribute (控件, 属性, bool)；QArrayData::deallocate (数据, 2, 8)。
+    CQCodeSite qtFromLatin1;
+    CQCodeSite qtObjectName;
+    CQCodeSite qtSetObjectName;
+    CQCodeSite qtSetStyleSheet;
+    CQCodeSite qtSetAttribute;
+    CQCodeSite qtDeallocate;
+} CQGroupRoleSites;
+
+/// 界面开关用到的入口，用法见 CQInterface.h。
+typedef struct {
+    /// (const std::string *名字, int 默认值, int 是否早期读取) -> 内部开关的整数值。
+    CQCodeSite flagValue;
+    /// (功能编号, int) -> 发现页是否显示。
+    CQCodeSite discoverVisible;
+    /// (功能编号) -> 侧边栏是否显示。
+    CQCodeSite sidebarVisible;
+    /// 「小店」入口是否显示，无参数。侧边栏和发现页各问一次，都要成立才显示。
+    CQCodeSite shopVisible;
+    CQCodeSite shopEntrance;
+    /// (设置存储, const std::string &键, bool 默认值) -> 布尔设置。
+    /// 同一模板有几份开头相同的实例，只能靠地址区分。
+    CQCodeSite boolSetting;
+    /// (设置存储, const std::string &键, int 默认值) -> 整数设置，与 boolSetting 同一模板。
+    /// 自动下载文件读 gAutoDownloadFile（布尔）和 gAutoDownloadFileSize（MB，默认 20）。
+    CQCodeSite intSetting;
+    /// 服务器下发「上传崩溃记录」「上传日志」命令时的处理函数 (self, 命令, 参数)，返回值不用。
+    CQCodeSite crashUpload;
+    CQCodeSite logUpload;
+    /// 资料卡：不是好友且不是自己时提前返回，不填共同群聊、个性签名等。words[6] 是那条 tbnz w0。
+    CQCodeSite strangerDetails;
+    /// 聊天列表：置顶聊天超出一屏才允许折叠。words[8] 是 cset w1, lo。
+    CQCodeSite stickyFold;
+    /// 消息媒体下载入口 (manager, message, type, priority, options) -> 结果经 x8 返回。
+    /// 收到消息时图片(2/3)和视频(0x20)以 priority 400 排队预载，不会真正下载；点开时为 0。
+    CQCodeSite mediaDownload;
+    /// 聊天列表判断「与上一条相隔是否超过 300 秒」，超过才显示时间。
+    /// words[2] 是 cmp x8, #0x12c（大于才显示）或 cmp x8, #0x12d（小于就不显示）。
+    CQCodeSite messageTime[5];
+    /// (朋友圈动态, 协议对象) 由服务器数据建一条动态。+0x0 是动态 ID，+0x168 是发布人。
+    /// 之后 0x42af4ec 检查 ID 不为 0 才放进列表。
+    CQCodeSite snsItem;
+    /// 没有登记的构建为空，打开对应开关时报告不支持。
+    const CQGroupRoleSites * _Nullable groupRole;
+} CQInterfaceSites;
+
+typedef struct {
+    const char *shortVersion;
+    const char *buildVersion;
+    const char *displayVersion;
+    /// Full-file SHA-256 of Contents/Resources/wechat.dylib.
+    /// Version strings alone are not sufficient to identify a build.
+    const char *dylibSHA256;
+    /// 可选：同一构建的另一份已核实文件。代码段必须与上面那份逐字节相同。
+    const char * _Nullable alternateDylibSHA256;
+    uint64_t patchAddress;
+    uint8_t expectedBytes[8];
+    uint8_t replacementBytes[8];
+
+    /// Optional parseRevokeXML entry and message layout for recall-tip mode.
+    /// Zero means this build only supports silent anti-revoke.
+    uint64_t revokeParserAddress;
+    uint32_t revokePrologue[4];
+    uint64_t revokeNewMsgIdOffset;
+    uint64_t revokeReplaceMsgOffset;
+
+    /// Optional common-message finalizer geometry for capturing the original
+    /// content before a later revoke event arrives.
+    uint64_t messageFinalizerAddress;
+    uint64_t messageFinalizerContinuation;
+    uint32_t messageFinalizerPrologue[4];
+    uint64_t messageServerIDOffset;
+    uint64_t messageTypeOffset;
+    uint64_t messageContentOffset;
+    /// 解析器把源记录 +0x38 的字符串抄到这里，消息屏蔽用。
+    /// 0 = 旧构建的 +0x160。
+    uint64_t messagePushOffset;
+    /// 0 = 本构建还没核实。这是 0x278 聊天消息的时间，不是撤回解析参数。
+    /// 270135 构造函数 0x4cbb198：秒在 +0x114，同一时刻的毫秒在 +0x100。
+    /// 捕获原消息时间用它们。解析对象把 revoketime 放在 +0x288，不能写这里。
+    uint64_t messageCreateTimeSecOffset;
+    uint64_t messageCreateTimeMsOffset;
+    /// 0 = 只写 revokeReplaceMsgOffset。270135 带 <revoketime> 时，
+    /// parseRevokeXML 把 <content> 写入 +0x1D0 后再赋给这两处
+    /// （0x4d20524、0x4d20530）。灰字读的是这两份。
+    uint64_t revokeDisplayCopyOffsetA;
+    uint64_t revokeDisplayCopyOffsetB;
+
+    /// Voice send pipeline. Still unregistered on every build: the bubble
+    /// switch does not read these fields. Offsets stay zero until a
+    /// prologue-checked send entry exists. Do not invent them.
+    uint64_t voiceSendAddress;
+    uint32_t voiceSendPrologue[4];
+    uint64_t voiceDataOffset;
+    uint64_t voiceDurationOffset;
+    uint64_t voiceFormatOffset;
+
+    /// Bubble-menu visibility gate for type 34. Zero means this build has no
+    /// verified gate and the switch stays disabled. 270135: sub_4D3AE38.
+    /// x0 is the menu view-model (menu+0x120); the wire type dword is at +8.
+    /// Text type 1 returns 1. Voice type 34 falls through to return 0.
+    /// The hook returns 1 only for type 34. This is not voiceSendAddress.
+    uint64_t voiceMenuGateAddress;
+    uint32_t voiceMenuGatePrologue[4];
+
+    /// Optional text-message long-press menu builder for 消息复读.
+    /// 270135: 0xcf46ac. 270351: 0xd31de8. Helper addresses live beside the
+    /// profile and are selected by build. Zero means the switch stays off.
+    uint64_t repeatMenuBuilderAddress;
+    uint32_t repeatMenuBuilderPrologue[4];
+
+    /// Optional avatar paint entry for 圆角头像. Zero means this build has no
+    /// verified entry yet: the feature
+    /// stays preference-only and the hook refuses to install. The entry is
+    /// Shared XImage bitmap paint (270135: 0x1f3c2cc). The hook keeps the
+    /// avatar percent on XAvatarImage, ContactHeadView and SNSAvatarHeadView
+    /// only. It reads mode at widget+468 (2=circle) and radii at +472/+476.
+    /// 100% forces mode 2; smaller percents use mode 1.
+    uint64_t avatarShapeAddress;
+    uint32_t avatarShapePrologue[4];
+    /// 头像绘制读的形状模式与半径。0 表示 270135 起沿用的 468/472/476。
+    uint64_t avatarModeOffset;
+    uint64_t avatarRadiusXOffset;
+    uint64_t avatarRadiusYOffset;
+
+    /// ChatMasterView::OnSelectedSession(std::string) 发射桩。
+    /// 270135: 0x1361b8。x0 是视图，x1 是用户名 std::string*。
+    /// 前 3 条指令可搬走，第 4 条是 adrp，必须留在原地。其它构建为 0。
+    uint64_t sessionSelectAddress;
+    uint32_t sessionSelectPrologue[3];
+
+    /// 新消息入库/刷新会话前的统一过滤函数：
+    /// x0 = 消息管理器，x1 = 0x278 字节的消息对象。返回 1 表示丢弃本条消息。
+    /// 不同构建未登记时保持 0，消息屏蔽拒绝安装，不猜地址。
+    uint64_t messageFilterAddress;
+    uint32_t messageFilterPrologue[4];
+
+    /// 接收循环里填充那条 0x278 消息的解析器。270390: 0x45bf724。
+    /// 唯一调用点是 0x45c1310；0x45c1300 只被接收循环 0x2dd361c 调用。
+    /// x0 是还没填的消息，x1 是源记录。源 +0x14 的类型由 0x45c049c 写入消息 +0x0C。
+    /// 源 +8 / +0x18 / +0x20 是 from / to / 正文的持有者，字符串在持有者 +8。
+    /// 屏蔽提示在解析前改这里，让微信自己做成系统消息。0 表示还没核实。
+    uint64_t messagePrepareAddress;
+    uint32_t messagePreparePrologue[4];
+    /// 微信自己的 libc++ string 赋值。270390: 0x6abcf78。0 表示不能改写正文。
+    uint64_t messageStringAssignAddress;
+
+    /// 朋友圈评论长按菜单构建函数。270351: 0x1bfd67c。270353: 0x1c00a88。270387: 0x1a6bfdc。270390: 0x1a66640。菜单在 x0 返回，
+    /// 钩子先执行这 16 字节再追加「复读」。0 表示开关保持关闭。
+    /// 不是聊天复读的 repeatMenuBuilderAddress。
+    uint64_t commentMenuBuilderAddress;
+    uint32_t commentMenuBuilderPrologue[4];
+
+    /// 聊天多选上限。下面每一处都非 0 才支持，缺一处开关置灰。
+    /// 控制器 / 提示窗口改的是初始化时的 mov #100。聊天视图往往在补丁之前
+    /// 就已经建好，字段里仍是 100，所以还要改真正读取这个字段的指令。
+    /// 提示条数、选择拒绝、范围累加、溢出判断都从 ldr 改成 mov #9999。
+    /// 转发窗口从记录向量的 ldp 起，共 8 条。第 4 条是 b.lo，
+    /// 条数达到 101 时写错误码 2（「选择的消息最多不超过100条」）。
+    /// 「选择到这里」不读控制器字段，虚调用取出范围条数后直接 cmp #100，
+    /// 大于等于就弹「最多选择100条」。窗口 6 条，最后一条 b.lt 改成无条件跳过。
+    /// 0 表示这一构建还没核实，不能猜。
+    uint64_t multiSelectControllerAddress;
+    uint32_t multiSelectControllerWindow[4];
+    uint64_t multiSelectTipAddress;
+    uint32_t multiSelectTipWindow[4];
+    uint64_t multiSelectForwardGateAddress;
+    uint32_t multiSelectForwardGateWindow[8];
+    uint64_t multiSelectTooltipAddress;
+    uint32_t multiSelectTooltipWindow[4];
+    uint64_t multiSelectCountGateAddress;
+    uint32_t multiSelectCountGateWindow[4];
+    uint64_t multiSelectRangeGateAddress;
+    uint32_t multiSelectRangeGateWindow[4];
+    uint64_t multiSelectOverflowGateAddress;
+    uint32_t multiSelectOverflowGateWindow[4];
+    uint64_t multiSelectReachGateAddress;
+    uint32_t multiSelectReachGateWindow[6];
+
+    /// 转发弹窗的会话多选上限（默认 9 个聊天）。两处都非 0 才支持，缺一处开关置灰。
+    /// 转发主入口与子选择页在填充 SessionPickerConfig.maxSelectCount 时使用 mov wR, #9；
+    /// 选择器内部对该字段为 0 时直接 cbz 跳过上限判断（即不设上限）。
+    /// 270690 紧跟 csinc w9, w9, wzr, eq，把 mov #9 改成 mov #0 后多选为 0、单选仍保持 1。
+    /// 0 表示这一构建还没核实，不能猜。
+    uint64_t forwardLimitPrimaryAddress;
+    uint32_t forwardLimitPrimaryWindow[4];
+    uint64_t forwardLimitSecondaryAddress;
+    uint32_t forwardLimitSecondaryWindow[4];
+
+    /// 输入框多图/多媒体「发送后合并展示照片」。三处都非 0 才支持，缺一处开关置灰。
+    /// 显示阈值在 UpdateMergePhotoOption：cmp wR, #2 / cset gt，改成 cmp #1 后
+    /// 2 张及以上才显示勾选框，1 张仍然不显示。
+    /// 默认勾选在 SyncMergePhotoCheckedState：m_sessionMergeMap 未命中时 mov wR, #0
+    /// 改成 mov #1。用户对该会话手动取消后，仍以记下的值为准。
+    /// 发送校验在合并分组函数：cmp wR, #2 / csel le，改成 cmp #1 后
+    /// count >= 2 且已勾选才进入合并发送。
+    /// 0 表示这一构建还没核实，不能猜。
+    uint64_t autoMergeVisibilityAddress;
+    uint32_t autoMergeVisibilityWindow[4];
+    uint64_t autoMergeDefaultCheckedAddress;
+    uint32_t autoMergeDefaultCheckedWindow[4];
+    uint64_t autoMergeSendGateAddress;
+    uint32_t autoMergeSendGateWindow[4];
+
+    /// 语音视图模型构造。270351: 0x78e98c。x0 是 ChatVoiceItemViewModel，
+    /// 4 个参数，返回 x0。前 16 字节能搬走，但单独不唯一，所以核对 44 字节。
+    /// 第 11 条是 bl，留在原地。0 表示这一构建还没核实。
+    uint64_t voiceAutoTextSetStateAddress;
+    uint32_t voiceAutoTextSetStateWindow[11];
+    /// 官方「转文字」。x0 是同一个视图模型，w1 必须是 1。
+    /// 只核对 32 字节，不改这条。270351 第 8 条是 adrp。
+    /// 270390 第 7 条是 adrp，第 8 条是 ldr。
+    /// 270604 菜单槽尾是 0x68f070。0x68fa34 序言更像旧点击，但菜单不调用它。
+    uint64_t voiceAutoTextOnClickAddress;
+    uint32_t voiceAutoTextOnClickWindow[8];
+    /// 长消息折叠。字数达到 8 时截成前 7 个字并接上「…更多」。
+    /// 270604 之前窗口第 2 条是 b.ge；270604 是 csetm + b.lt。
+    /// 窗口 6 条，0 表示这一构建还没核实，不能猜。
+    uint64_t messageFoldGateAddress;
+    uint32_t messageFoldGateWindow[6];
+
+    /// 旧的录音条开关。不再作为安装条件，保持 0。
+    uint64_t voiceAutoTextFeatureCheckAddress;
+    uint32_t voiceAutoTextFeatureCheckWindow[6];
+    /// MessageData 对象首 qword 里的虚表。0 表示语音自动转文字仍用 270351 的
+    /// 0xa002468。只在复制函数把这个地址写进对象时登记。
+    uint64_t messageDataVtableAddress;
+
+    /// 本地联系人/群聊 FTS 搜索入口（search_contact_fts）与结果项构造函数。
+    /// 270690: search=0x25c9d40, ctor=0x417aba0。
+    /// x0 是 FTS 引擎（+0x90 映射器，映射器 +0x28 含带锁内存 unordered_map<rowid, username>），
+    /// x1 是查询 std::string*，w2 是 isPinyin（0=contact_fts, 1=contact_fts_pinyin），
+    /// x3 是 cancelFlag，x8 返回 std::shared_ptr<std::list<FTSContactItem>>。
+    /// 0 表示这一构建还没核实，原始 ID 搜索开关保持置灰。
+    uint64_t contactFtsSearchAddress;
+    uint32_t contactFtsSearchPrologue[4];
+    uint64_t contactFtsItemCtorAddress;
+    uint32_t contactFtsItemCtorPrologue[4];
+    /// 同步查询 contact_fts.db（[engine + 0x08]）所需的 WCDB Handle 与 SQLite3 C API。
+    /// 直接在同一工作线程的 WCDB 连接池上查 `SELECT rowid, local_type, search_key FROM contact_fts WHERE rowid IN (...)`，
+    /// 零协程、零 TLS，天然过滤非好友群成员并复用微信自身的真实备注/昵称/群名。
+    uint64_t wcdbGetHandleAddress;
+    uint32_t wcdbGetHandlePrologue[4];
+    uint64_t wcdbGetInnerHandleAddress;
+    uint32_t wcdbGetInnerHandlePrologue[4];
+    uint64_t wcdbHandleDtorAddress;
+    uint32_t wcdbHandleDtorPrologue[4];
+    uint64_t sqlitePrepareV2Address;
+    uint32_t sqlitePrepareV2Prologue[4];
+    uint64_t sqliteStepAddress;
+    uint32_t sqliteStepPrologue[4];
+    uint64_t sqliteFinalizeAddress;
+    uint32_t sqliteFinalizePrologue[4];
+    uint64_t sqliteColumnInt64Address;
+    uint32_t sqliteColumnInt64Prologue[4];
+    uint64_t sqliteColumnTextAddress;
+    uint32_t sqliteColumnTextPrologue[4];
+    uint64_t sqliteColumnBytesAddress;
+    uint32_t sqliteColumnBytesPrologue[4];
+
+    uint64_t avatarVtables[3];
+    /// 收藏语音转发。nullptr 表示这一构建还没核实，开关置灰。
+    const CQFavoriteVoiceSites * _Nullable favoriteVoice;
+    const CQInterfaceSites * _Nullable interface;
+} CQPatchProfile;
+
+typedef struct {
+    BOOL supported;
+    BOOL alreadyPatched;
+    CQPatchProfile profile;
+    NSString *shortVersion;
+    NSString *buildVersion;
+    NSString *wechatDylibPath;
+    NSString *failureReason;
+} CQAppInspection;
+
+/// Reads a WeChat.app without loading it.
+/// Returns NO only for hard errors: missing Info.plist, not WeChat,
+/// missing wechat.dylib, missing host architecture, or unreadable Mach-O.
+/// Unknown CFBundleVersion and patch-byte mismatch set supported=NO
+/// and failureReason, then return YES so the installer can still copy.
+BOOL CQInspectWeChatApp(NSString *appPath, CQAppInspection *inspection, NSError **error);
+
+/// Returns the version profile for the current WeChat process.
+const CQPatchProfile * _Nullable CQCurrentProcessProfile(NSError **error);
+
+/// 主副本 bundle id 是 com.tencent.xinWeChat。多开副本是
+/// com.tencent.xinWeChat.WCRefineMulti<N>，插件必须同样放行。
+/// selfTest 为真时另外接受 com.tencent.xinWeChat.ChunqingTest 前缀。
+BOOL CQHostBundleIdentifierAllowed(NSString *bundleIdentifier, BOOL selfTest);
+
+/// 270390：资料链接查不到记录时，0x7311f4 的 csinc 把标志强制置 1，
+/// 下一条 ldr w8, [x21, #0x1c4] 在 x21 为 0 时闪退。
+/// 不能改成 csel：那会掉进 0x731250，两条固定文案分别是
+/// 「你撤回了一条群公告」和「你撤回了一条消息」。
+/// x22 为空时改跳 0x73127c 的普通文本。字节对不上就不写。其它构建直接返回 YES。
+BOOL CQInstallNullProfileGuard(NSError **error);
+
+/// 270604：公众号搜索的上报在 0x2ff880 调用 nlohmann::json::dump
+/// （补丁窗口 0x2ff868）。270690 的窗口在 0x3058e8，270691 在 0x305a28。
+/// w4=0 是 error_handler::strict。log_buffer 里的历史词若含非法 UTF-8，
+/// dump 抛 type_error，调用方没有 catch，进程 abort。
+/// 这 28 字节只出现一次。把 mov w4,#0 改成 mov w4,#1（replace），
+/// 非法字节换成 U+FFFD。字节对不上就不写。其它构建直接返回 YES。
+BOOL CQInstallBrandSearchDumpGuard(NSError **error);
+
+/// 270690：搜索聊天记录里的语音条，转写视图还没建出来时
+/// onVoiceTextUpdated（0x4fe5d8）和 onVoiceTranscribing（0x4fe3bc）
+/// 的 cbz 在 +0x4c0 为空时仍跳进去读 +0x538，空指针闪退。
+/// 270691 同一对回调在 0x4fe718 和 0x4fe4fc，cbz 的跳转目标没变。
+/// 两处各 24 字节只出现一次。把 cbz 改跳到清理并返回。
+/// 字节对不上就不写。其它构建直接返回 YES。
+BOOL CQInstallVoiceTextViewNullGuard(NSError **error);
+
+/// 4.2.1 各构建共用的函数序言（转发栈帧 0x1a0、消息复制、收件人插入）。
+BOOL CQBuildUses421Entries(const char * _Nullable build);
+
+/// MessageData 在 +0x2D8 多出非字符串字段，尾部两个字符串挪到 +0x2E0 / +0x2F8。
+BOOL CQBuildUsesExtendedMessageData(const char * _Nullable build);
+
+/// Applies or restores the memory-only patch in the current WeChat process.
+BOOL CQApplyAntiRevokePatch(NSError **error);
+BOOL CQRestoreAntiRevokePatch(NSError **error);
+
+/// Reports the real bytes currently present in the loaded wechat.dylib.
+CQPatchState CQCurrentProcessPatchState(NSError **error);
+
+/// Human-readable support list for the CLI and diagnostics.
+NSArray<NSString *> *CQSupportedBuildDescriptions(void);
+
+NS_ASSUME_NONNULL_END

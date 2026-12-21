@@ -1,0 +1,310 @@
+#import "CQOriginalID.h"
+#import "CQProcess.h"
+#import "CQGroupName.h"
+#import "CQLibcppString.h"
+
+#import <Foundation/Foundation.h>
+#import <mach/mach.h>
+#import <mach/mach_vm.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <vector>
+
+NSString *const CQOriginalIDFrontDidChangeNotification =
+    @"CQOriginalIDFrontDidChangeNotification";
+
+namespace {
+
+// 270135 消息对象布局（libc++ std::string 每字段 24 字节）：
+//   +0x0C 消息类型(u32)   +0x18 fromUsr   +0x30 toUsr   +0x48 群内真实发送者
+//   自己发的群消息：+0x18=self、+0x30=群ID；收到的群消息：+0x18=群ID、+0x30=self；
+//   私聊：一方 peer 一方 self。+0x48 群消息时是成员 wxid/别名，不进会话表。
+//   正文 std::string 在 +0x130（CQPatchProfiles 登记，本模块不再用它）。
+constexpr uint64_t kFromUsrOffset = 0x18;
+constexpr uint64_t kToUsrOffset = 0x30;
+[[maybe_unused]] constexpr uint64_t kActualFromOffset = 0x48;
+constexpr size_t kMaxSessions = 128;
+constexpr size_t kMaxValueBytes = 64;
+
+struct SessionRecord {
+    std::string value;
+    std::string kind;
+    time_t lastSeen;
+};
+
+std::mutex gMutex;
+std::vector<SessionRecord> gSessions;
+std::string gSelfID;   // 登录目录名，或群消息里非 @chatroom 的一端
+std::string gFront;    // 当前打开的会话。不靠 lastSeen 冒充，后来的消息顶不掉它
+
+bool ReadLibcppStringAt(const void *object, std::string &out) {
+    const auto *bytes = reinterpret_cast<const uint8_t *>(object);
+    if (!CQIsReadable(bytes, 24)) return false;
+    CQLibcppStringView view = CQInspectLibcppString(bytes);
+    if (!view.valid || !view.data || view.length == 0 || view.length > kMaxValueBytes) {
+        return false;
+    }
+    if (!CQIsReadable(view.data, view.length)) return false;
+    out.assign(view.data, view.length);
+    return true;
+}
+
+bool IsIDCharset(const std::string &value) {
+    const std::string imSuffix = "@im.chatroom";
+    size_t limit = value.size();
+    if (value.size() > imSuffix.size() &&
+        value.compare(value.size() - imSuffix.size(), imSuffix.size(), imSuffix) == 0) {
+        limit = value.size() - imSuffix.size();
+    }
+    for (size_t i = 0; i < limit; ++i) {
+        unsigned char c = static_cast<unsigned char>(value[i]);
+        if (!(isalnum(c) || c == '_' || c == '-' || c == '@')) return false;
+    }
+    return true;
+}
+
+std::string KindForValue(const std::string &value) {
+    auto startsWith = [&value](const char *prefix) {
+        return value.rfind(prefix, 0) == 0;
+    };
+    auto endsWith = [&value](const char *suffix) {
+        size_t n = strlen(suffix);
+        return value.size() >= n && value.compare(value.size() - n, n, suffix) == 0;
+    };
+    if (endsWith("@chatroom") || endsWith("@im.chatroom")) return "群";
+    if (startsWith("gh_")) return "公众号";
+    if (endsWith("@openim")) return "企业微信";
+    return "用户";
+}
+
+bool ReadWrapString(const void *object, uint64_t offset, std::string &out) {
+    const auto *base = reinterpret_cast<const uint8_t *>(object);
+    if (!ReadLibcppStringAt(base + offset, out)) return false;
+    if (out.empty() || out.size() > kMaxValueBytes || !IsIDCharset(out)) return false;
+    return true;
+}
+
+void EvictIfNeeded(const std::string &keep) {
+    while (gSessions.size() > kMaxSessions) {
+        auto victim = gSessions.end();
+        for (auto it = gSessions.begin(); it != gSessions.end(); ++it) {
+            if (it->value == keep) continue;
+            if (!gFront.empty() && it->value == gFront) continue;
+            if (victim == gSessions.end() || it->lastSeen < victim->lastSeen) victim = it;
+        }
+        if (victim == gSessions.end()) return;
+        gSessions.erase(victim);
+    }
+}
+
+void TouchSession(const std::string &value, const std::string &kind, bool bumpSeen) {
+    std::lock_guard<std::mutex> lock(gMutex);
+    for (auto &record : gSessions) {
+        if (record.value != value) continue;
+        if (bumpSeen) record.lastSeen = time(nullptr);
+        if (!kind.empty() && record.kind != kind) record.kind = kind;
+        return;
+    }
+    gSessions.push_back({value, kind, time(nullptr)});
+    EvictIfNeeded(value);
+}
+
+void TouchFront(const std::string &value, const std::string &kind) {
+    std::lock_guard<std::mutex> lock(gMutex);
+    if (!gSelfID.empty() && value == gSelfID) return;
+    gFront = value;
+    for (const auto &record : gSessions) {
+        if (record.value == value) return;
+    }
+    gSessions.push_back({value, kind, time(nullptr)});
+    EvictIfNeeded(value);
+}
+
+void RecordSession(const std::string &value, const std::string &kind) {
+    TouchSession(value, kind, true);
+}
+
+// 微信沙盒里 NSHomeDirectory 就是容器根。登录目录名即自己的 wxid，
+// 这样私聊不用先等一条群消息才能和自己区分开。多个账号目录则不猜。
+void EnsureSelfFromLogin(void) {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        @autoreleasepool {
+            NSString *login = [NSHomeDirectory() stringByAppendingPathComponent:
+                @"Documents/xwechat_files/all_users/login"];
+            NSArray<NSString *> *names =
+                [[NSFileManager defaultManager] contentsOfDirectoryAtPath:login error:nil];
+            NSString *found = nil;
+            NSFileManager *files = [NSFileManager defaultManager];
+            for (NSString *name in names) {
+                if (name.length == 0 || [name hasPrefix:@"."]) continue;
+                BOOL isDir = NO;
+                NSString *path = [login stringByAppendingPathComponent:name];
+                if (![files fileExistsAtPath:path isDirectory:&isDir] || !isDir) continue;
+                if (found) return;
+                found = name;
+            }
+            if (found.length == 0 || found.length > kMaxValueBytes) return;
+            std::string value(found.UTF8String ?: "");
+            if (value.empty() || !IsIDCharset(value)) return;
+            std::lock_guard<std::mutex> lock(gMutex);
+            if (gSelfID.empty()) gSelfID = std::move(value);
+        }
+    });
+}
+
+}  // namespace
+
+NSString *CQOriginalIDSelfWXID(void) {
+    EnsureSelfFromLogin();
+    std::string value;
+    {
+        std::lock_guard<std::mutex> lock(gMutex);
+        value = gSelfID;
+    }
+    if (value.empty()) return nil;
+    return [NSString stringWithUTF8String:value.c_str()];
+}
+
+void CQObserveMessageObject(const void *object) {
+    if (!object) return;
+    EnsureSelfFromLogin();
+
+    std::string fromUsr;
+    std::string toUsr;
+    if (!ReadWrapString(object, kFromUsrOffset, fromUsr) ||
+        !ReadWrapString(object, kToUsrOffset, toUsr)) {
+        return;
+    }
+
+    auto endsWithChatroom = [](const std::string &value) {
+        auto hasSuffix = [&value](const char *suffix) {
+            size_t n = strlen(suffix);
+            return value.size() >= n && value.compare(value.size() - n, n, suffix) == 0;
+        };
+        return hasSuffix("@chatroom") || hasSuffix("@im.chatroom");
+    };
+    bool fromIsGroup = endsWithChatroom(fromUsr);
+    bool toIsGroup = endsWithChatroom(toUsr);
+    if (fromIsGroup != toIsGroup) {
+        // 群消息：群 ID 即会话；另一端是自己的 wxid，顺手学习（后续私聊用）。
+        const std::string &groupID = fromIsGroup ? fromUsr : toUsr;
+        RecordSession(groupID, "群");
+        // 群名依赖微信线程局部存储(TLS)里的库上下文，只在微信自己的调用栈有效。
+        NSString *groupSession = [NSString stringWithUTF8String:groupID.c_str()];
+        CQGroupNameLearn(groupSession);
+        const std::string &other = fromIsGroup ? toUsr : fromUsr;
+        if (!other.empty() && !endsWithChatroom(other)) {
+            std::lock_guard<std::mutex> lock(gMutex);
+            if (gSelfID != other) gSelfID = other;
+        }
+        return;
+    }
+
+    // 私聊：两端里不是自己的那个是会话；self 未知时先跳过（一条群消息即可学到）。
+    std::string self;
+    {
+        std::lock_guard<std::mutex> lock(gMutex);
+        self = gSelfID;
+    }
+    if (self.empty()) return;
+    std::string session;
+    if (fromUsr == self) session = toUsr;
+    else if (toUsr == self) session = fromUsr;
+    else return;
+    if (session.empty() || session == self) return;
+    RecordSession(session, KindForValue(session));
+}
+
+void CQOriginalIDObserveObject(const void *object) {
+    // 捕获点在任何线程触发；读取全部带防御，异常不得外抛。
+    @try {
+        CQObserveMessageObject(object);
+    } @catch (...) {
+    }
+}
+
+static void CQPostFrontChanged(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[NSNotificationCenter defaultCenter]
+            postNotificationName:CQOriginalIDFrontDidChangeNotification
+                          object:nil];
+    });
+}
+
+extern "C" void CQOriginalIDNoteSelectedUsername(const void *username) {
+    @try {
+        if (!username) return;
+        EnsureSelfFromLogin();
+        std::string value;
+        if (!ReadLibcppStringAt(username, value)) return;
+        if (value.empty() || value.size() > kMaxValueBytes || !IsIDCharset(value)) return;
+        TouchFront(value, KindForValue(value));
+        NSString *session = [NSString stringWithUTF8String:value.c_str()];
+        CQGroupNameLearn(session);
+        CQPostFrontChanged();
+    } @catch (...) {
+    }
+}
+
+NSString *CQOriginalIDFrontValue(void) {
+    std::string front;
+    {
+        std::lock_guard<std::mutex> lock(gMutex);
+        front = gFront;
+    }
+    if (front.empty()) return @"";
+    return [NSString stringWithUTF8String:front.c_str()] ?: @"";
+}
+
+NSArray<NSDictionary<NSString *, NSString *> *> *CQOriginalIDRecentSessions(void) {
+    std::vector<SessionRecord> snapshot;
+    std::string front;
+    {
+        std::lock_guard<std::mutex> lock(gMutex);
+        snapshot = gSessions;
+        front = gFront;
+    }
+    std::sort(snapshot.begin(), snapshot.end(),
+              [&front](const SessionRecord &a, const SessionRecord &b) {
+                  bool aFront = !front.empty() && a.value == front;
+                  bool bFront = !front.empty() && b.value == front;
+                  if (aFront != bFront) return aFront;
+                  return a.lastSeen > b.lastSeen;
+              });
+
+    NSMutableArray<NSDictionary<NSString *, NSString *> *> *result = [NSMutableArray array];
+    NSDateFormatter *today = [[NSDateFormatter alloc] init];
+    today.dateFormat = @"HH:mm";
+    NSDateFormatter *otherDay = [[NSDateFormatter alloc] init];
+    otherDay.dateFormat = @"M/d HH:mm";
+    for (const auto &record : snapshot) {
+        NSDate *date = [NSDate dateWithTimeIntervalSince1970:record.lastSeen];
+        NSString *seen = [[NSCalendar currentCalendar] isDateInToday: date]
+            ? [today stringFromDate:date]
+            : [otherDay stringFromDate:date];
+        BOOL isFront = !front.empty() && record.value == front;
+        [result addObject:@{
+            @"kind": [NSString stringWithUTF8String:record.kind.c_str()] ?: @"ID",
+            @"value": [NSString stringWithUTF8String:record.value.c_str()] ?: @"",
+            @"lastSeen": seen ?: @"",
+            @"epoch": [NSString stringWithFormat:@"%ld", (long)record.lastSeen],
+            @"front": isFront ? @"1" : @"0",
+        }];
+    }
+    return result;
+}
+
+void CQOriginalIDClearSessions(void) {
+    {
+        std::lock_guard<std::mutex> lock(gMutex);
+        gSessions.clear();
+        gFront.clear();
+    }
+    CQPostFrontChanged();
+}
